@@ -3340,6 +3340,8 @@ static void esp_hosted_run_startup_probe(FAR struct esp_hosted_driver_s *priv)
                                     ESP_HOSTED_RPC_GET_COPROCESSOR_FWVERSION);
   if (ret < 0)
     {
+      priv->startup_probe_pending = true;
+      priv->startup_probe_sent = false;
       nwarn("ESP-Hosted firmware-version RPC failed: %d\n", ret);
     }
 }
