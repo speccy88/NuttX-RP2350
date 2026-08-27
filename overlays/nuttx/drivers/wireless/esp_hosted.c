@@ -196,6 +196,7 @@ struct esp_hosted_driver_s
   struct work_s rx_work;
   struct work_s poll_work;
   mutex_t lock;
+  spinlock_t state_lock;
 #ifdef CONFIG_ESP_HOSTED_WLAN
   netpkt_queue_t rx_queue;
   spinlock_t rx_lock;
@@ -1966,6 +1967,7 @@ static int esp_hosted_parse_sta_disconnected_event(
 {
   int32_t resp;
   int ret;
+  irqstate_t flags;
 
   ret = esp_hosted_parse_response_status(payload, len, &resp);
   if (ret < 0)
@@ -1976,8 +1978,12 @@ static int esp_hosted_parse_sta_disconnected_event(
   if (priv->wlan_registered)
     {
       priv->carrier_on = false;
+
+      flags = spin_lock_irqsave(&priv->state_lock);
       priv->rx_poll_budget = 0;
       priv->rx_force_poll = false;
+      spin_unlock_irqrestore(&priv->state_lock, flags);
+
       priv->stats.wlan_link_down_count++;
       netdev_lower_carrier_off(&priv->lower);
     }
@@ -2512,10 +2518,14 @@ static int esp_hosted_schedule_rx_work(FAR struct esp_hosted_driver_s *priv)
 static void esp_hosted_arm_rx_poll(FAR struct esp_hosted_driver_s *priv,
                                    uint8_t budget)
 {
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&priv->state_lock);
   if (budget > priv->rx_poll_budget)
     {
       priv->rx_poll_budget = budget;
     }
+  spin_unlock_irqrestore(&priv->state_lock, flags);
 }
 #endif
 
@@ -2524,12 +2534,19 @@ static void esp_hosted_schedule_rx_poll(FAR struct esp_hosted_driver_s *priv)
 #ifdef CONFIG_ESP_HOSTED_WLAN
   if (priv->wlan_registered && priv->ifup && priv->carrier_on)
     {
-      bool burst = priv->rx_poll_budget > 0;
+      bool burst;
       int ret;
-
+      irqstate_t flags;
+      flags = spin_lock_irqsave(&priv->state_lock);
+      burst = priv->rx_poll_budget > 0;
       if (burst)
         {
           priv->rx_force_poll = true;
+        }
+      spin_unlock_irqrestore(&priv->state_lock, flags);
+
+      if (burst)
+        {
           if (!work_available(&priv->poll_work))
             {
               (void)work_cancel(ESP_HOSTED_WORK_QUEUE, &priv->poll_work);
@@ -2548,7 +2565,9 @@ static void esp_hosted_schedule_rx_poll(FAR struct esp_hosted_driver_s *priv)
         !burst);
       if (ret >= 0 && burst)
         {
+          flags = spin_lock_irqsave(&priv->state_lock);
           priv->rx_poll_budget--;
+          spin_unlock_irqrestore(&priv->state_lock, flags);
         }
       else if (ret < 0 && burst)
         {
@@ -2561,16 +2580,21 @@ static void esp_hosted_schedule_rx_poll(FAR struct esp_hosted_driver_s *priv)
 static int esp_hosted_dataready_isr(int irq, FAR void *context, FAR void *arg)
 {
   FAR struct esp_hosted_driver_s *priv = arg;
+  irqstate_t flags;
 
   UNUSED(irq);
   UNUSED(context);
 
+  flags = spin_lock_irqsave(&priv->state_lock);
   if (priv->recovering)
     {
+      spin_unlock_irqrestore(&priv->state_lock, flags);
       return OK;
     }
 
   priv->dataready_seen = true;
+  spin_unlock_irqrestore(&priv->state_lock, flags);
+
   priv->stats.dataready_irq_count++;
 
 #ifdef CONFIG_ESP_HOSTED_WLAN
@@ -2666,11 +2690,15 @@ static int esp_hosted_wlan_ifdown(FAR struct netdev_lowerhalf_s *dev)
 {
   FAR struct esp_hosted_driver_s *priv =
     (FAR struct esp_hosted_driver_s *)dev;
+  irqstate_t flags;
 
   priv->ifup = false;
   priv->carrier_on = false;
+
+  flags = spin_lock_irqsave(&priv->state_lock);
   priv->rx_poll_budget = 0;
   priv->rx_force_poll = false;
+  spin_unlock_irqrestore(&priv->state_lock, flags);
   netdev_lower_carrier_off(&priv->lower);
   esp_hosted_wlan_clear_rx_queue(priv);
   return OK;
@@ -2845,6 +2873,7 @@ static int esp_hosted_wlan_disconnect(FAR struct netdev_lowerhalf_s *dev)
   FAR struct esp_hosted_driver_s *priv =
     (FAR struct esp_hosted_driver_s *)dev;
   int ret;
+  irqstate_t flags;
 
   ret = esp_hosted_send_rpc_request(priv, ESP_HOSTED_RPC_WIFI_DISCONNECT);
   if (ret < 0)
@@ -2853,8 +2882,12 @@ static int esp_hosted_wlan_disconnect(FAR struct netdev_lowerhalf_s *dev)
     }
 
   priv->carrier_on = false;
+
+  flags = spin_lock_irqsave(&priv->state_lock);
   priv->rx_poll_budget = 0;
   priv->rx_force_poll = false;
+  spin_unlock_irqrestore(&priv->state_lock, flags);
+
   priv->stats.wlan_disconnect_count++;
   netdev_lower_carrier_off(&priv->lower);
   return OK;
@@ -3340,6 +3373,8 @@ static void esp_hosted_run_startup_probe(FAR struct esp_hosted_driver_s *priv)
                                     ESP_HOSTED_RPC_GET_COPROCESSOR_FWVERSION);
   if (ret < 0)
     {
+      priv->startup_probe_pending = true;
+      priv->startup_probe_sent = false;
       nwarn("ESP-Hosted firmware-version RPC failed: %d\n", ret);
     }
 }
@@ -3385,6 +3420,7 @@ static int esp_hosted_drain_rx(FAR struct esp_hosted_driver_s *priv,
   unsigned int i;
   int drained = 0;
   int ret;
+  irqstate_t flags;
 
   if (limit == 0 || limit > ESP_HOSTED_RX_WORK_DRAIN_LIMIT)
     {
@@ -3393,7 +3429,15 @@ static int esp_hosted_drain_rx(FAR struct esp_hosted_driver_s *priv,
 
   for (i = 0; i < limit; i++)
     {
-      bool had_dataready = priv->dataready_seen;
+      bool had_dataready;
+
+      flags = spin_lock_irqsave(&priv->state_lock);
+      had_dataready = priv->dataready_seen;
+      if (had_dataready)
+        {
+          priv->dataready_seen = false;
+        }
+      spin_unlock_irqrestore(&priv->state_lock, flags);
 
 #ifdef CONFIG_ESP_HOSTED_WLAN
       /* Leave frames in the coprocessor when the NuttX network thread is
@@ -3425,12 +3469,14 @@ static int esp_hosted_drain_rx(FAR struct esp_hosted_driver_s *priv,
                           nxmutex_lock(&priv->lock);
       if (ret < 0)
         {
-          return drained > 0 ? drained : ret;
-        }
+          if (had_dataready)
+            {
+              flags = spin_lock_irqsave(&priv->state_lock);
+              priv->dataready_seen = true;
+              spin_unlock_irqrestore(&priv->state_lock, flags);
+            }
 
-      if (had_dataready)
-        {
-          priv->dataready_seen = false;
+          return drained > 0 ? drained : ret;
         }
 
       ret = esp_hosted_exchange_dummy_locked(priv);
@@ -3451,17 +3497,23 @@ static void esp_hosted_rx_work(FAR void *arg)
 {
   FAR struct esp_hosted_driver_s *priv = arg;
   bool force_poll;
+  irqstate_t flags;
 #ifdef CONFIG_ESP_HOSTED_WLAN
   int ret;
 #endif
 
+  flags = spin_lock_irqsave(&priv->state_lock);
   if (priv->recovering)
     {
+      spin_unlock_irqrestore(&priv->state_lock, flags);
       return;
     }
+  spin_unlock_irqrestore(&priv->state_lock, flags);
 
+    flags = spin_lock_irqsave(&priv->state_lock);
   force_poll = priv->rx_force_poll;
   priv->rx_force_poll = false;
+  spin_unlock_irqrestore(&priv->state_lock, flags);
 
   (void)esp_hosted_drain_rx(priv, force_poll,
                             ESP_HOSTED_RX_WORK_DRAIN_LIMIT, false);
@@ -3498,10 +3550,13 @@ static void esp_hosted_rx_work(FAR void *arg)
                             ESP_HOSTED_RX_WORK_DRAIN_LIMIT, false);
 #endif
 
+  flags = spin_lock_irqsave(&priv->state_lock);
   if (priv->recovering)
     {
+      spin_unlock_irqrestore(&priv->state_lock, flags);
       return;
     }
+  spin_unlock_irqrestore(&priv->state_lock, flags);
 
 #ifdef CONFIG_ESP_HOSTED_WLAN
   if (priv->wlan_registered &&
@@ -3521,7 +3576,9 @@ static void esp_hosted_rx_work(FAR void *arg)
     {
       int schedule_ret;
 
+      flags = spin_lock_irqsave(&priv->state_lock);
       priv->dataready_seen = true;
+      spin_unlock_irqrestore(&priv->state_lock, flags);
 #ifdef CONFIG_ESP_HOSTED_WLAN
       esp_hosted_arm_rx_poll(priv, ESP_HOSTED_RX_POLL_IRQ_BUDGET);
 #endif
@@ -3538,11 +3595,15 @@ static void esp_hosted_rx_work(FAR void *arg)
 static void esp_hosted_rx_poll_work(FAR void *arg)
 {
   FAR struct esp_hosted_driver_s *priv = arg;
+  irqstate_t flags;
 
 #ifdef CONFIG_ESP_HOSTED_WLAN
   if (priv->wlan_registered && priv->ifup && priv->carrier_on)
     {
+      flags = spin_lock_irqsave(&priv->state_lock);
       priv->rx_force_poll = true;
+      spin_unlock_irqrestore(&priv->state_lock, flags);
+
       esp_hosted_schedule_rx_work(priv);
     }
 #else
@@ -3595,6 +3656,7 @@ static void esp_hosted_reset_coprocessor(FAR struct esp_hosted_driver_s *priv)
 static void esp_hosted_prime_transport(FAR struct esp_hosted_driver_s *priv)
 {
   int ret;
+  irqstate_t flags;
 
   if (!priv->config.gpio->handshake_ready(priv->config.gpio_arg))
     {
@@ -3614,7 +3676,10 @@ static void esp_hosted_prime_transport(FAR struct esp_hosted_driver_s *priv)
 
   if (priv->config.gpio->data_ready(priv->config.gpio_arg))
     {
+      flags = spin_lock_irqsave(&priv->state_lock);
       priv->dataready_seen = true;
+      spin_unlock_irqrestore(&priv->state_lock, flags);
+
       esp_hosted_schedule_rx_work(priv);
     }
   else if (priv->startup_probe_pending
@@ -3629,7 +3694,14 @@ static void esp_hosted_prime_transport(FAR struct esp_hosted_driver_s *priv)
 
 static void esp_hosted_reset_runtime_state(FAR struct esp_hosted_driver_s *priv)
 {
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&priv->state_lock);
   priv->dataready_seen = false;
+  priv->rx_poll_budget = 0;
+  priv->rx_force_poll = false;
+  spin_unlock_irqrestore(&priv->state_lock, flags);
+
   priv->init_seen = false;
   priv->startup_probe_pending = true;
   priv->startup_probe_sent = false;
@@ -3639,8 +3711,6 @@ static void esp_hosted_reset_runtime_state(FAR struct esp_hosted_driver_s *priv)
 #ifdef CONFIG_ESP_HOSTED_WLAN
   priv->ifup = false;
   priv->carrier_on = false;
-  priv->rx_poll_budget = 0;
-  priv->rx_force_poll = false;
   priv->wlan_control_start_pending = false;
   priv->wlan_control_started = false;
   priv->mac_probe_sent = false;
@@ -3667,6 +3737,7 @@ static void esp_hosted_reset_runtime_state(FAR struct esp_hosted_driver_s *priv)
 int esp_hosted_spi_initialize(FAR const struct esp_hosted_config_s *config)
 {
   int ret;
+  irqstate_t flags;
 
   ret = esp_hosted_validate_config(config);
   if (ret < 0)
@@ -3677,6 +3748,7 @@ int esp_hosted_spi_initialize(FAR const struct esp_hosted_config_s *config)
   memset(&g_esp_hosted, 0, sizeof(g_esp_hosted));
   g_esp_hosted.config = *config;
   nxmutex_init(&g_esp_hosted.lock);
+  spin_lock_init(&g_esp_hosted.state_lock);
 
 #ifdef CONFIG_ESP_HOSTED_WLAN
   spin_lock_init(&g_esp_hosted.rx_lock);
@@ -3711,7 +3783,10 @@ int esp_hosted_spi_initialize(FAR const struct esp_hosted_config_s *config)
 
   if (g_esp_hosted.config.gpio->data_ready(g_esp_hosted.config.gpio_arg))
     {
+      flags = spin_lock_irqsave(&g_esp_hosted.state_lock);
       g_esp_hosted.dataready_seen = true;
+      spin_unlock_irqrestore(&g_esp_hosted.state_lock, flags);
+
       esp_hosted_schedule_rx_work(&g_esp_hosted);
     }
   else if (g_esp_hosted.startup_probe_pending)
@@ -3732,6 +3807,7 @@ int esp_hosted_spi_recover(void)
   FAR struct esp_hosted_driver_s *priv = &g_esp_hosted;
   int irq_ret;
   int ret;
+  irqstate_t flags;
 
   ret = esp_hosted_validate_config(&priv->config);
   if (ret < 0)
@@ -3739,8 +3815,10 @@ int esp_hosted_spi_recover(void)
       return ret;
     }
 
-  irq_ret = esp_hosted_enable_irq(priv, false);
+  flags = spin_lock_irqsave(&priv->state_lock);
   priv->recovering = true;
+  spin_unlock_irqrestore(&priv->state_lock, flags);
+  irq_ret = esp_hosted_enable_irq(priv, false);
   (void)work_cancel_sync(ESP_HOSTED_WORK_QUEUE, &priv->rx_work);
   (void)work_cancel_sync(ESP_HOSTED_WORK_QUEUE, &priv->poll_work);
   (void)work_cancel(ESP_HOSTED_WORK_QUEUE, &priv->rx_work);
@@ -3749,7 +3827,9 @@ int esp_hosted_spi_recover(void)
   ret = nxmutex_lock(&priv->lock);
   if (ret < 0)
     {
+      flags = spin_lock_irqsave(&priv->state_lock);
       priv->recovering = false;
+      spin_unlock_irqrestore(&priv->state_lock, flags);
       return ret;
     }
 
@@ -3757,7 +3837,9 @@ int esp_hosted_spi_recover(void)
   esp_hosted_reset_coprocessor(priv);
   nxmutex_unlock(&priv->lock);
 
+  flags = spin_lock_irqsave(&priv->state_lock);
   priv->recovering = false;
+  spin_unlock_irqrestore(&priv->state_lock, flags);
   esp_hosted_prime_transport(priv);
   esp_hosted_run_startup_probe(priv);
   (void)esp_hosted_drain_rx(priv, false,
@@ -3771,7 +3853,10 @@ int esp_hosted_spi_recover(void)
 
   if (priv->config.gpio->data_ready(priv->config.gpio_arg))
     {
+      flags = spin_lock_irqsave(&priv->state_lock);
       priv->dataready_seen = true;
+      spin_unlock_irqrestore(&priv->state_lock, flags);
+
       esp_hosted_schedule_rx_work(priv);
     }
   else if (priv->startup_probe_pending)
@@ -3834,15 +3919,21 @@ int esp_hosted_spi_pump(unsigned int budget, bool force)
 
 int esp_hosted_spi_get_stats(FAR struct esp_hosted_stats_s *stats)
 {
+  irqstate_t flags;
+
   if (stats == NULL)
     {
       return -EINVAL;
     }
 
   *stats = g_esp_hosted.stats;
+  flags = spin_lock_irqsave(&g_esp_hosted.state_lock);
   stats->current_dataready_seen = g_esp_hosted.dataready_seen ? 1 : 0;
 #ifdef CONFIG_ESP_HOSTED_WLAN
   stats->current_rx_poll_budget = g_esp_hosted.rx_poll_budget;
+#endif
+  spin_unlock_irqrestore(&g_esp_hosted.state_lock, flags);
+#ifdef CONFIG_ESP_HOSTED_WLAN
   stats->current_rx_queue_depth =
     g_esp_hosted.stats.current_rx_queue_depth;
   stats->wlan_current_ifup = g_esp_hosted.ifup ? 1 : 0;
